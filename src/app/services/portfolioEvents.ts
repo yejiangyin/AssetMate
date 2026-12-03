@@ -529,6 +529,11 @@ function dividendEventAmountForClosed(event: PortfolioEvent, closed: ClosedHoldi
   return event.currency === closed.currency ? event.amount : event.amountInBase;
 }
 
+export function isMigratedHoldingDividendSummary(event: PortfolioEvent) {
+  return event.type === "cash_dividend" && event.source === "migration" &&
+    event.id.startsWith("migration:cash-dividend-summary:");
+}
+
 export function buildPortfolioEventFromCorporateAction(
   holding: Holding,
   action: CorporateActionLike,

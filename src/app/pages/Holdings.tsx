@@ -29,7 +29,7 @@ import {
 } from "../i18n";
 import type { Language } from "../context/AppContext";
 import type { PortfolioEvent } from "../services/portfolioEvents";
-import { summarizeHoldingDividends, type HoldingDividendSummary } from "../utils/holdingDividendSummary";
+import { holdingDisplayPnl, summarizeHoldingDividends, type HoldingDividendSummary } from "../utils/holdingDividendSummary";
 import {
   computeFundEffectiveDate,
   computeFundOrderConfirmDate,
@@ -149,15 +149,6 @@ function requiresWholeTradeQuantity(input: Pick<Holding, "market" | "assetType">
 
 function holdingMarketValue(h: Holding) {
   return h.quantity * h.currentPrice;
-}
-
-function holdingTotalPnl(h: Holding) {
-  return h.quantity * (h.currentPrice - h.costPrice);
-}
-
-function holdingTotalPnlRate(h: Holding) {
-  const cost = h.quantity * h.costPrice;
-  return cost > 0 ? holdingTotalPnl(h) / cost : 0;
 }
 
 function todayLocalYMD() {
@@ -1535,12 +1526,13 @@ const HoldingCard = memo(function HoldingCard({
   const text = t(language).holdings;
   const [hovered, setHovered] = useState(false);
   const todayC    = profitColor(h.todayPnl);
-  const totalPnl  = holdingTotalPnl(h);
-  const totalRate = holdingTotalPnlRate(h);
+  const { costPrice: displayCostPrice, pnl: totalPnl, rate: totalRate } = holdingDisplayPnl(h, dividendSummary);
+  const totalRateText = totalRate === null ? "—" : formatPercent(totalRate, 2, "en-US");
   const todayDividend = todayDividendAmount(h);
   const totalC    = profitColor(totalPnl);
   const isFundHolding = h.market === "FUND" || h.assetType === "fund";
   const hasComparablePrices = h.costPrice > 0 && h.currentPrice > 0;
+  const adjustedCostPrice = dividendSummary?.adjustedCostPrice ?? null;
   const badge     = getSecurityBadge(h.market, h.assetType, language);
   const group     = groups.find((g) => g.id === h.groupId);
   const sign      = pnlSign;
@@ -1666,13 +1658,13 @@ const HoldingCard = memo(function HoldingCard({
             </p>
             <p style={{ color: todayC, fontSize: 11, marginTop: 1 }}>
               {sign(h.todayPnl)}{privacyMode ? `${sym || h.currency}--` : todayPnlText}
-              &nbsp;<span style={{ fontSize: 10 }}>({`${sign(h.todayPnlRate)}${(Number.isFinite(h.todayPnlRate) ? h.todayPnlRate * 100 : 0).toFixed(2)}%`})</span>
+              &nbsp;<span style={{ fontSize: 10 }}>({formatPercent(h.todayPnlRate, 2, "en-US")})</span>
             </p>
             <p style={{ color: totalC, fontSize: 10, marginTop: 1, whiteSpace: "nowrap" }}>
               {totalPnlLabel}{" "}
               {privacyMode
-                ? `${sym || h.currency}-- (${sign(totalRate)}${(totalRate * 100).toFixed(2)}%)`
-                : `${sign(totalPnl)}${totalPnlText} (${sign(totalRate)}${(totalRate * 100).toFixed(2)}%)`}
+                ? `${sym || h.currency}-- (${totalRateText})`
+                : `${sign(totalPnl)}${totalPnlText} (${totalRateText})`}
             </p>
           </div>
         </div>
@@ -1682,8 +1674,15 @@ const HoldingCard = memo(function HoldingCard({
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             {hasComparablePrices ? (
               <>
-              <span className="shrink-0" style={{ color: "var(--text-micro)", fontSize: 10 }}>
-                {text.cost} <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>{privacyMode ? "***" : fmtCostPrice(h.costPrice)}</span>
+              <span
+                className="shrink-0"
+                style={{ color: "var(--text-micro)", fontSize: 10 }}
+                title={adjustedCostPrice !== null && !privacyMode ? text.dividendAdjustedCostHint(fmtCostPrice(h.costPrice)) : undefined}
+              >
+                {adjustedCostPrice === null ? text.cost : text.dividendAdjustedCost}{" "}
+                <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
+                  {privacyMode ? "***" : fmtCostPrice(displayCostPrice)}
+                </span>
               </span>
               <span aria-hidden="true" style={{ color: "var(--text-micro)", fontSize: 12 }}>→</span>
               <span className="shrink-0" style={{ color: "var(--text-micro)", fontSize: 10 }}>
@@ -2217,6 +2216,22 @@ export function Holdings() {
     void refresh();
   }, [isRefreshing, lastRefreshAt, refresh]);
 
+  const dividendSummaries = useMemo(() => {
+    const lastCloseByHoldingId = new Map<string, string>();
+    for (const closed of closedHoldings) {
+      if (closed.isPartial) continue;
+      if (closed.closedAt > (lastCloseByHoldingId.get(closed.sourceHoldingId) ?? "")) {
+        lastCloseByHoldingId.set(closed.sourceHoldingId, closed.closedAt);
+      }
+    }
+    const summaries = new Map<string, HoldingDividendSummary>();
+    for (const holding of holdings) {
+      const summary = summarizeHoldingDividends(holding, portfolioEvents, lastCloseByHoldingId.get(holding.id));
+      if (summary) summaries.set(holding.id, summary);
+    }
+    return summaries;
+  }, [holdings, closedHoldings, portfolioEvents]);
+
   /* filtered + sorted holdings */
   const filtered = useMemo(() => {
     const sortValue = (holding: Holding) => {
@@ -2224,7 +2239,7 @@ export function Holdings() {
         case "todayPnlRate":
           return holdingTodayPnlRate(holding);
         case "totalPnlRate":
-          return holdingTotalPnlRate(holding);
+          return holdingDisplayPnl(holding, dividendSummaries.get(holding.id)).rate;
         case "marketValue":
         default:
           return convertAmount(holdingMarketValue(holding), holding.currency, "CNY");
@@ -2241,10 +2256,12 @@ export function Holdings() {
       .sort((a, b) => {
         const av = sortValue(a);
         const bv = sortValue(b);
+        if (av === null) return bv === null ? 0 : 1;
+        if (bv === null) return -1;
         const diff = av - bv;
         return sortDesc ? -diff : diff;
       });
-  }, [holdings, activeGroup, search, sortKey, sortDesc]);
+  }, [holdings, activeGroup, search, sortKey, sortDesc, dividendSummaries]);
 
   const activeGroupMeta = activeGroup === "ALL"
     ? null
@@ -2276,12 +2293,6 @@ export function Holdings() {
   }, [activeGroup, closedHoldings, search]);
 
   const holdingById = useMemo(() => new Map(holdings.map((holding) => [holding.id, holding])), [holdings]);
-  const dividendSummaries = useMemo(() => new Map(
-    holdings.flatMap((holding) => {
-      const summary = summarizeHoldingDividends(holding, portfolioEvents);
-      return summary ? [[holding.id, summary] as const] : [];
-    }),
-  ), [holdings, portfolioEvents]);
   const closedById = useMemo(() => new Map(closedHoldings.map((holding) => [holding.id, holding])), [closedHoldings]);
   const transactionIdentities = useMemo(() => {
     const byId = new Map(holdings.map((holding) => [holding.id, holding]));
@@ -2359,9 +2370,11 @@ export function Holdings() {
     const source = filtered;
     const totalAsset   = source.reduce((s, h) => s + convertAmount(holdingMarketValue(h), h.currency, currency), 0);
     const todayPnl     = source.reduce((s, h) => s + convertAmount(h.todayPnl, h.currency, currency), 0);
-    const cumulPnl     = source.reduce((s, h) => s + convertAmount(holdingTotalPnl(h), h.currency, currency), 0);
+    const cumulPnl     = source.reduce((s, h) => (
+      s + convertAmount(holdingDisplayPnl(h, dividendSummaries.get(h.id)).pnl, h.currency, currency)
+    ), 0);
     return { totalAsset, todayPnl, cumulPnl };
-  }, [currency, filtered]);
+  }, [currency, dividendSummaries, filtered]);
 
   /* ── closed-history strip stats: realized P/L, cost basis, proceeds ── */
   const closedStripStats = useMemo(() => {
