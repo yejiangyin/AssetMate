@@ -15,6 +15,7 @@ import {
   computeBaselineBreakdown,
   computeReturnBreakdown,
   dedupePortfolioEvents,
+  isMigratedHoldingDividendSummary,
   migratePortfolioEvents,
   normalizePortfolioEvents,
   normalizePortfolioEventBaseline,
@@ -725,6 +726,22 @@ export function buildClosedHolding(
     closedAt,
     isPartial: isPartial || undefined,
   };
+}
+
+export function correctMigratedHoldingDividend(
+  holding: Holding,
+  event: PortfolioEvent,
+  amount: number,
+  closedHoldings: ClosedHolding[],
+): Holding {
+  if (holding.id !== event.holdingId || holding.currency !== event.currency ||
+      !isMigratedHoldingDividendSummary(event)) return holding;
+  const wasClosed = closedHoldings.some((closed) => (
+    closed.sourceHoldingId === holding.id && !closed.isPartial &&
+    closed.closedAt >= event.createdAt.slice(0, 10)
+  ));
+  if (wasClosed) return holding;
+  return { ...holding, cashDividendTotal: Math.max(0, (holding.cashDividendTotal ?? 0) - event.amount + amount) };
 }
 
 function todayShanghaiYMD(date = new Date()) {
@@ -2861,7 +2878,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         fxRateEstimated: currentEvent.currency.toUpperCase() !== "CNY" && patch.date !== todayLocalYMD(),
         note: patch.note?.trim() ?? "",
       };
-      if (currentEvent.holdingId && currentEvent.corporateActionId) {
+      if (isMigratedHoldingDividendSummary(currentEvent)) {
+        holdings = holdings.map((holding) => correctMigratedHoldingDividend(holding, currentEvent, signedAmount, s.closedHoldings));
+      } else if (currentEvent.holdingId && currentEvent.corporateActionId) {
         holdings = holdings.map((holding) => {
           if (holding.id !== currentEvent.holdingId) return holding;
           const oldAction = (holding.corporateActions ?? []).find((item) => item.id === currentEvent.corporateActionId);
@@ -2895,11 +2914,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setState((s) => {
       const target = s.portfolioEvents.find((event) => event.id === id);
       if (!target) return s;
-      const holdings = target.holdingId && target.corporateActionId
-        ? s.holdings.map((holding) => holding.id === target.holdingId
+      let holdings = s.holdings;
+      if (isMigratedHoldingDividendSummary(target)) {
+        holdings = holdings.map((holding) => correctMigratedHoldingDividend(holding, target, 0, s.closedHoldings));
+      } else if (target.holdingId && target.corporateActionId) {
+        holdings = holdings.map((holding) => holding.id === target.holdingId
           ? reverseCorporateAction(holding, target.corporateActionId!)
-          : holding)
-        : s.holdings;
+          : holding);
+      }
       const portfolioEvents = dedupePortfolioEvents(s.portfolioEvents.filter((event) => event.id !== id));
       return {
         ...s,

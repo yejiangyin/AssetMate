@@ -5,6 +5,7 @@ import {
   applyAutomaticCorporateActions,
   buildClosedHolding,
   computeStats,
+  correctMigratedHoldingDividend,
   loadInitialState,
   preserveHoldingLedgerFields,
   resolveFundDividendReinvestPrice,
@@ -36,6 +37,19 @@ function holding(patch: Partial<Holding> = {}): Holding {
     ...patch,
   };
 }
+
+test("corrects or removes a migrated dividend from the active holding total", () => {
+  const current = holding({ cashDividendTotal: 50 });
+  const event: PortfolioEvent = {
+    id: "migration:cash-dividend-summary:h1:2026-06-01:50:30",
+    holdingId: "h1", currency: "USD", source: "migration", type: "cash_dividend",
+    date: "2026-05-10", amount: 30, amountInBase: 30, createdAt: "2026-06-01T00:00:00.000Z",
+  };
+  assert.equal(correctMigratedHoldingDividend(current, event, 10, []).cashDividendTotal, 30);
+  assert.equal(correctMigratedHoldingDividend(current, event, 0, []).cashDividendTotal, 20);
+  const priorClose = buildClosedHolding(current, 100, "2026-06-02");
+  assert.equal(correctMigratedHoldingDividend(current, event, 0, [priorClose]), current);
+});
 
 describe("holding ledger edit guard", () => {
   test("preserves financial identity, position, and corporate-action history", () => {
