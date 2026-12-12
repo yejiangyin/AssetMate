@@ -1,6 +1,6 @@
 const OPEN_MODE_KEY = "asset-helper:open-mode";
 const DEFAULT_MODE = "popup";
-const SIDE_PANEL_PATH = "index.html?view=sidepanel";
+const SIDE_PANEL_PATH = "sidepanel.html";
 const POPUP_PATH = "index.html";
 const SNAPSHOT_ALARM = "asset-helper:daily-snapshot-reminder";
 const SNAPSHOT_DUE_KEY = "asset-helper:snapshot-due-dates:v1";
