@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useState, useCallback, useEffect, useMemo, useRef } from "react";
+import { STORAGE_KEY, STORAGE_BACKUP_KEY, SAVED_BACKTESTS_KEY, clearPortfolioExtras, readPortfolioRaw, replacePortfolio, withPortfolioLock } from "./portfolioStorage";
+import React, { createContext, useLayoutEffect, useContext, useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { groups as initialGroups, holdings as initialHoldings, closedHoldings as initialClosedHoldings, Group, Holding, ClosedHolding, type TransactionCostProfile } from "../data/mockData";
 import { FX, refreshPrices, resolveFundEstimateUpdate, toCNY } from "../services/priceRefresher";
 import { MarketType, DCAFrequency, isMarketOpenNow, isTradingDay, refreshTradingCalendar } from "../services/tradingCalendar";
@@ -490,7 +491,7 @@ interface AppContextType extends AppState {
   refresh:            () => Promise<void>;
   exportPortfolio:    () => string;
   importPortfolio:    (raw: string) => { ok: boolean; error?: string };
-  clearLocalData:     () => void;
+  clearLocalData:     () => Promise<void>;
   addGroup:           (g: Omit<Group, "id" | "sort">) => void;
   updateGroup:        (id: string, patch: Partial<Omit<Group, "id" | "sort">>) => void;
   removeGroup:        (id: string) => void;
@@ -518,9 +519,6 @@ interface AppContextType extends AppState {
 /* ─── context ────────────────────────────────────────── */
 const AppContext = createContext<AppContextType | null>(null);
 
-const STORAGE_KEY = "asset-helper:v2";
-const STORAGE_BACKUP_KEY = "asset-helper:v2:backup";
-const SAVED_BACKTESTS_KEY = "asset-helper:saved-backtests:v1";
 const STORAGE_VERSION = 6;
 const REFRESH_META_KEY = "asset-helper:portfolio-refresh-meta:v1";
 const REFRESH_RECENT_TTL = 45_000;
@@ -1581,21 +1579,39 @@ function shouldSkipCoordinatedRefresh(now = Date.now()) {
   return false;
 }
 
-export function loadInitialState(): AppState {
+type SnapshotInputs = Pick<AppState, "holdings" | "portfolioEvents" | "portfolioEventBaseline">;
+
+// Price backfills use immutable portfolio inputs. A trade, FX correction or
+// replacement portfolio invalidates the result even when the date is the same.
+export function sameSnapshotInputs(before: SnapshotInputs, after: SnapshotInputs) {
+  return before.holdings === after.holdings &&
+    before.portfolioEvents === after.portfolioEvents &&
+    before.portfolioEventBaseline === after.portfolioEventBaseline;
+}
+
+function validateHoldings(holdings: Holding[]) {
+  const ids = new Set<string>();
+  for (const item of holdings) {
+    if (!item?.id || typeof item.id !== "string" || ids.has(item.id) ||
+        typeof item.symbol !== "string" || !item.symbol.trim() ||
+        !Number.isFinite(item.quantity) || !Number.isFinite(item.costPrice) || !Number.isFinite(item.currentPrice)) {
+      throw new Error("Invalid holding");
+    }
+    ids.add(item.id);
+  }
+}
+
+export function loadInitialState(source?: string | null): AppState {
   const base = defaultState();
   if (typeof window === "undefined") return base;
   let raw: string | null = null;
   try {
-    raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return base;
+    raw = source === undefined ? readPortfolioRaw() : source;
+    if (raw === null) return base;
     const saved = JSON.parse(raw) as Partial<PersistedState>;
-    // An empty holdings array means the user explicitly cleared their data
-    // (clearLocalData writes []). Only fall back to demo holdings when the
-    // key is missing entirely (first run / pre-migration). Same for groups.
-    const hasSavedHoldings = Array.isArray(saved.holdings);
-    const holdings = hasSavedHoldings
-      ? saved.holdings!.map(normalizeHolding)
-      : base.holdings;
+    if (!Array.isArray(saved?.holdings)) throw new Error("Invalid portfolio");
+    validateHoldings(saved.holdings);
+    const holdings = saved.holdings.map(normalizeHolding);
     const closedHoldings = Array.isArray(saved.closedHoldings)
       ? saved.closedHoldings
           .map((item) => normalizeClosedHolding(item as Partial<ClosedHolding> & Record<string, unknown>))
@@ -1684,45 +1700,62 @@ export function loadInitialState(): AppState {
       dcaPanelHoldingId: null,
     };
   } catch {
-    // Back up the unparseable/legacy blob so the user can recover it via export,
-    // and mark the session as load-failed so the persist effect skips overwriting
-    // the user's real (backed-up) data with demo state.
     if (raw) {
       try { window.localStorage.setItem(STORAGE_BACKUP_KEY, raw); } catch { /* best effort */ }
     }
-    return { ...base, loadFailed: true, storageError: base.language === "en"
-      ? "Saved data could not be loaded (it may be corrupted). A backup was saved. Please export a backup and re-import if needed."
-      : "本地数据加载失败（可能已损坏），已自动备份。请导出备份后按需重新导入。" };
+    return { ...blankState(base), loadFailed: true, storageError: base.language === "en"
+      ? "Unable to read portfolio. Saving is paused. Export the original data or import a valid backup."
+      : "本地数据加载失败，已暂停保存。请导出原始数据或导入有效备份。" };
+  }
+}
+
+function recoveryData(raw: string | null) {
+  if (raw === null) throw new Error("Portfolio unavailable");
+  return raw;
+}
+
+function readInitialPortfolio() {
+  try {
+    const raw = readPortfolioRaw();
+    return { raw, state: loadInitialState(raw) };
+  } catch {
+    return { raw: null, state: loadInitialState() };
   }
 }
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<AppState>(() => loadInitialState());
+  const rawRef = useRef<string | null>(null);
+  const [state, setState] = useState<AppState>(() => {
+    const initial = readInitialPortfolio();
+    rawRef.current = initial.raw;
+    return initial.state;
+  });
+  const generation = useRef(0);
+  const lastSnapshot = useRef<string | null>(null);
   const stateRef = useRef(state);
   const refreshPromiseRef = useRef<Promise<void> | null>(null);
   const pendingRefreshOptionsRef = useRef<{ forceCorporateActions?: boolean; bypassCoordination?: boolean } | null>(null);
   const corporateActionRefreshPromiseRef = useRef<Promise<void> | null>(null);
   const recomputeInProgressRef = useRef(false);
   const eventFxBackfillInProgressRef = useRef(false);
-  const persistTimerRef = useRef<number | null>(null);
-  const persistedSnapshotRef = useRef<PersistedState | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     stateRef.current = state;
   }, [state]);
 
   useEffect(() => {
     if (eventFxBackfillInProgressRef.current || !state.portfolioEvents.some((event) => event.fxRateEstimated)) return;
     eventFxBackfillInProgressRef.current = true;
+    const version = generation.current;
     void backfillPortfolioEventFxRates(state.portfolioEvents)
       .then((events) => {
-        if (events === state.portfolioEvents) return;
+        if (version !== generation.current || events === state.portfolioEvents) return;
         const resolvedById = new Map(events.map((event) => [event.id, event]));
         setState((latest) => ({
           ...latest,
           portfolioEvents: latest.portfolioEvents.map((event) => {
             const resolved = resolvedById.get(event.id);
-            return resolved && !resolved.fxRateEstimated ? {
+            return resolved && state.portfolioEvents.includes(event) && !resolved.fxRateEstimated ? {
               ...event,
               amountInBase: resolved.amountInBase,
               capitalFlowInBase: resolved.capitalFlowInBase,
@@ -1811,8 +1844,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!currentHoldings.length) return Promise.resolve();
     if (corporateActionRefreshPromiseRef.current) return corporateActionRefreshPromiseRef.current;
 
+    const version = generation.current;
     const task = fetchCorporateActionMap(currentHoldings, force)
       .then(({ actions, failedCount }) => {
+        if (generation.current !== version) return;
         applyCorporateActionsToLatestState(actions);
         if (failedCount > 0) {
           setState((state) => ({
@@ -1824,6 +1859,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       })
       .catch(() => {
+        if (version !== generation.current) return;
         setState((state) => ({
           ...state,
           lastRefreshError: state.language === "en"
@@ -1844,6 +1880,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // fund's latest NAV date advanced, replacing the stale snapshots with values
   // computed from the now-available official NAV history.
   const recomputeStaleSnapshots = useCallback(async (dates: string[]) => {
+    const version = generation.current;
     const queued = [...new Set([...readStaleSnapshotRecomputeQueue(), ...dates])].sort();
     writeStaleSnapshotRecomputeQueue(queued);
     if (recomputeInProgressRef.current) return;
@@ -1857,8 +1894,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         events: current.portfolioEvents,
         baseline: current.portfolioEventBaseline,
       });
+      if (generation.current !== version || !sameSnapshotInputs(current, stateRef.current)) return;
       if (result.snapshots.length) {
         setState((latest) => {
+          if (generation.current !== version || !sameSnapshotInputs(current, latest)) return latest;
           const replacements = new Map(result.snapshots.map((snapshot) => [snapshot.date, snapshot]));
           return {
             ...latest,
@@ -1870,14 +1909,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         });
       }
       const completed = new Set(result.completedDates);
-      writeStaleSnapshotRecomputeQueue(queued.filter((date) => !completed.has(date)));
+      writeStaleSnapshotRecomputeQueue(readStaleSnapshotRecomputeQueue().filter((date) => !completed.has(date)));
     } finally {
       recomputeInProgressRef.current = false;
     }
   }, []);
 
+  // Start only after React has committed the refreshed holdings.
+  useEffect(() => {
+    if (state.lastRefreshAt && !state.loadFailed) void recomputeStaleSnapshots([]);
+  }, [state.lastRefreshAt, state.loadFailed, recomputeStaleSnapshots]);
+
   /* live price refresh */
   const doRefresh = useCallback(async (currentHoldings: Holding[], options: { forceCorporateActions?: boolean; bypassCoordination?: boolean } = {}) => {
+    if (stateRef.current.loadFailed) return;
+    const version = generation.current;
     const coordinated = !options.forceCorporateActions && !options.bypassCoordination;
     if (coordinated && shouldSkipCoordinatedRefresh()) return;
     if (coordinated) writeRefreshMeta({ ...readRefreshMeta(), startedAt: Date.now() });
@@ -1886,6 +1932,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const priceMap = await refreshPrices(
         currentHoldings.map((h) => ({ id: h.id, symbol: h.symbol, market: h.market }))
       );
+      if (version !== generation.current) return;
       // Detect fund holdings whose official NAV just advanced; their previous
       // snapshots may carry a stale unrealizedPnl based on the older NAV and
       // need to be recomputed with the now-published official value.
@@ -1900,9 +1947,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         existingDates,
         todayLocalYMD(),
       );
+      const requested = new Map(currentHoldings.map(item => [item.id, item]));
       setState((s) => {
+        if (version !== generation.current) return s;
         const now = new Date();
         const updated = s.holdings.map((h) => {
+          const original = requested.get(h.id);
+          if (original?.symbol !== h.symbol || original.market !== h.market) return h;
           const liveUpdate = priceMap[h.id];
           if (!liveUpdate) return h;
           const lp = liveUpdate.price;
@@ -2014,17 +2065,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           lastRefreshError: "",
         };
       });
-      // Also retries dates persisted after an earlier provider/storage failure.
-      void recomputeStaleSnapshots(staleDates);
+      if (staleDates.length) writeStaleSnapshotRecomputeQueue([...readStaleSnapshotRecomputeQueue(), ...staleDates]);
       void runCorporateActionRefresh(currentHoldings, options.forceCorporateActions);
     } catch (error) {
+      if (version !== generation.current) return;
       if (coordinated) writeRefreshMeta({ ...readRefreshMeta(), startedAt: 0 });
       const message = error instanceof Error && error.message
         ? error.message
         : "行情刷新失败";
       setState((s) => ({ ...s, isRefreshing: false, lastRefreshError: message }));
     }
-  }, [applyDCAState, recomputeStaleSnapshots, runCorporateActionRefresh]);
+  }, [applyDCAState, runCorporateActionRefresh]);
 
   const runRefresh = useCallback((currentHoldings: Holding[], options: { forceCorporateActions?: boolean; bypassCoordination?: boolean } = {}) => {
     if (refreshPromiseRef.current) {
@@ -2051,6 +2102,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const runSnapshotBackfill = useCallback(async (queuedDates: string[]) => {
     const current = stateRef.current;
+    const version = generation.current;
     const today = todayLocalYMD();
     const existingDates = current.assetSnapshots.map((snapshot) => snapshot.date);
     const dates = collectMissingSnapshotDates(existingDates, queuedDates, today, MAX_PORTFOLIO_SNAPSHOTS);
@@ -2066,8 +2118,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       events: current.portfolioEvents,
       baseline: current.portfolioEventBaseline,
     });
+    if (generation.current !== version || !sameSnapshotInputs(current, stateRef.current)) return { completedDates: [], failedDates: dates };
     if (result.snapshots.length) {
       setState((latest) => {
+        if (generation.current !== version || !sameSnapshotInputs(current, latest)) return latest;
         const replacements = new Map(result.snapshots.map((snapshot) => [snapshot.date, snapshot]));
         return {
           ...latest,
@@ -2082,6 +2136,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // closes before this completes, the dates remain queued for the next run.
       await new Promise((resolve) => window.setTimeout(resolve, 350));
     }
+    if (generation.current !== version || !sameSnapshotInputs(current, stateRef.current)) return { completedDates: [], failedDates: dates };
     const persistedDates = readPersistedSnapshotDates();
     const acknowledged = [...new Set([
       ...alreadySatisfied,
@@ -2098,7 +2153,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // from fetching data at all, leaving it showing stale values with no
     // "refreshing" indication. Each view should always refresh at least once
     // on open.
+    const version = generation.current;
+    if (stateRef.current.loadFailed) return;
     void getSnapshotDueDates().then(async (response) => {
+      if (version !== generation.current) return;
       const queuedDates = response.dates ?? [];
       let failedBackfillCount = 0;
       try {
@@ -2107,79 +2165,83 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       } catch {
         // Missing dates stay unacknowledged and will be retried next time.
         failedBackfillCount = 1;
-      } finally {
-        await runRefresh(stateRef.current.holdings, {
-          forceCorporateActions: Boolean(queuedDates.length),
-          bypassCoordination: true,
-        });
-        if (queuedDates.length) {
-          await new Promise((resolve) => window.setTimeout(resolve, 350));
-          const persistedDates = readPersistedSnapshotDates();
-          const satisfied = queuedDates.filter((date) => persistedDates.has(date));
-          if (satisfied.length) await acknowledgeSnapshotDueDates(satisfied);
-        }
-        if (failedBackfillCount > 0) {
-          setState((latest) => ({
-            ...latest,
-            lastRefreshError: latest.language === "en"
-              ? `${failedBackfillCount} historical snapshot${failedBackfillCount === 1 ? "" : "s"} could not be backfilled and will retry next time.`
-              : `${failedBackfillCount} 天历史收益快照暂未补算成功，下次打开将自动重试。`,
-          }));
-        }
+      }
+      if (version !== generation.current) return;
+      await runRefresh(stateRef.current.holdings, {
+        forceCorporateActions: Boolean(queuedDates.length),
+        bypassCoordination: true,
+      });
+      if (queuedDates.length) {
+        await new Promise((resolve) => window.setTimeout(resolve, 350));
+        if (version !== generation.current) return;
+        const persistedDates = readPersistedSnapshotDates();
+        const satisfied = queuedDates.filter((date) => persistedDates.has(date));
+        if (satisfied.length) await acknowledgeSnapshotDueDates(satisfied);
+      }
+      if (failedBackfillCount > 0) {
+        setState((latest) => ({
+          ...latest,
+          lastRefreshError: latest.language === "en"
+            ? `${failedBackfillCount} historical snapshot${failedBackfillCount === 1 ? "" : "s"} could not be backfilled and will retry next time.`
+            : `${failedBackfillCount} 天历史收益快照暂未补算成功，下次打开将自动重试。`,
+        }));
       }
     });
   }, [runRefresh, runSnapshotBackfill]);
 
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    // If the initial load failed, the in-memory state is demo data. Skip
-    // persisting so we don't overwrite the user's backed-up real data.
-    if (state.loadFailed) return;
-    persistedSnapshotRef.current = persistedSnapshot;
-    if (persistTimerRef.current != null) window.clearTimeout(persistTimerRef.current);
-    persistTimerRef.current = window.setTimeout(() => {
-      const saved = savePersistedState(persistedSnapshot, { clearCachesOnFailure: true });
-      const storageError = saved.ok
-        ? ""
-        : stateRef.current.language === "en"
-          ? "Changes could not be saved because extension storage is full. Clear local data or export a backup before continuing."
-          : "数据未能保存：浏览器扩展存储空间不足。请先导出备份或清理本地数据后再继续。";
-      setState((current) => current.storageError === storageError ? current : { ...current, storageError });
-      persistTimerRef.current = null;
-    }, 250);
-  }, [persistedSnapshot, state.loadFailed]);
-
-  useEffect(() => {
-    if (typeof window === "undefined") return undefined;
-    return () => {
-      if (persistTimerRef.current != null) {
-        window.clearTimeout(persistTimerRef.current);
-        persistTimerRef.current = null;
-      }
-      if (persistedSnapshotRef.current) savePersistedState(persistedSnapshotRef.current);
-    };
+  const adoptPortfolio = useCallback((next: AppState, raw: string | null) => {
+    generation.current++;
+    rawRef.current = raw;
+    lastSnapshot.current = JSON.stringify(buildPersistedState(next));
+    stateRef.current = next;
+    setState(next);
   }, []);
 
+  const syncPortfolio = useCallback(() => {
+    const raw = readPortfolioRaw();
+    if (raw === rawRef.current) return;
+    const current = stateRef.current;
+    const next = raw === null ? blankState(current) : loadInitialState(raw);
+    if (current.privacyMode) next.privacyMode = true;
+    if (!next.loadFailed && lastSnapshot.current !== JSON.stringify(buildPersistedState(current))) {
+      next.storageError = current.language === "en"
+        ? "Another window saved first. Local changes were not saved. Check and retry."
+        : "其他窗口已先保存，本窗口修改未写入，请核对后重试。";
+    }
+    adoptPortfolio(next, raw);
+  }, [adoptPortfolio]);
+
+  useLayoutEffect(() => {
+    if (state.loadFailed) return;
+    const version = generation.current;
+    const serialized = JSON.stringify(persistedSnapshot);
+    if (lastSnapshot.current === serialized) return;
+    let cancelled = false;
+    const failed = () => {
+      if (cancelled || version !== generation.current) return;
+      const storageError = stateRef.current.language === "en"
+        ? "Changes could not be saved. Export a backup and check storage."
+        : "数据未能保存，请导出备份并检查存储空间。";
+      setState(current => current.storageError === storageError ? current : { ...current, storageError });
+    };
+    void withPortfolioLock(() => {
+      if (cancelled || version !== generation.current) return;
+      if (readPortfolioRaw() !== rawRef.current) return syncPortfolio();
+      if (!savePersistedState(persistedSnapshot, { clearCachesOnFailure: true }).ok) return failed();
+      rawRef.current = readPortfolioRaw();
+      lastSnapshot.current = serialized;
+      if (stateRef.current.storageError) setState(current => ({ ...current, storageError: "" }));
+    }).catch(failed);
+    return () => { cancelled = true; };
+  }, [persistedSnapshot, state.loadFailed, syncPortfolio]);
+
   useEffect(() => {
-    if (typeof window === "undefined") return;
     const handleStorage = (event: StorageEvent) => {
-      if (event.key !== STORAGE_KEY || !event.newValue) return;
-      const next = loadInitialState();
-      setState((current) => ({
-        ...next,
-        isRefreshing: current.isRefreshing,
-        lastRefreshed: current.lastRefreshed,
-        lastRefreshAt: current.lastRefreshAt,
-        lastRefreshError: current.lastRefreshError,
-        storageError: current.storageError,
-        detailTarget: current.detailTarget,
-        dcaPanelOpen: current.dcaPanelOpen,
-        dcaPanelHoldingId: current.dcaPanelHoldingId,
-      }));
+      if (event.key === STORAGE_KEY || event.key === null) syncPortfolio();
     };
     window.addEventListener("storage", handleStorage);
     return () => window.removeEventListener("storage", handleStorage);
-  }, []);
+  }, [syncPortfolio]);
 
   useEffect(() => {
     // The service worker owns toolbar click behavior. A newly opened side panel
@@ -2223,15 +2285,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setDividendReinvest = useCallback((v: boolean) => setState((s) => ({ ...s, dividendReinvest: v })), []);
   const setDefaultOpenMode = useCallback((v: ExtensionOpenMode) => {
     const mode = normalizeOpenMode(v);
-    setState((s) => {
-      const next = { ...s, defaultOpenMode: mode };
-      savePersistedState(buildPersistedState(next));
-      return next;
-    });
+    setState((s) => ({ ...s, defaultOpenMode: mode }));
     void syncExtensionOpenMode(mode);
   }, []);
 
-  const exportPortfolio = useCallback(() => JSON.stringify({
+  const exportPortfolio = useCallback(() => state.loadFailed ? recoveryData(rawRef.current) : JSON.stringify({
     exportedAt: new Date().toISOString(),
     app: "资产助手",
     version: STORAGE_VERSION,
@@ -2262,18 +2320,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const importPortfolio = useCallback((raw: string) => {
     try {
-      // Back up current data before attempting import, so users can recover if import fails.
-      if (typeof window !== "undefined") {
-        try {
-          const currentRaw = window.localStorage.getItem(STORAGE_KEY);
-          if (currentRaw) window.localStorage.setItem(STORAGE_BACKUP_KEY, currentRaw);
-        } catch { /* best effort */ }
-      }
       const parsed = JSON.parse(raw);
       const data = parsed?.data ?? parsed;
       if (!Array.isArray(data?.holdings)) {
         return { ok: false, error: importPortfolioError(stateRef.current.language, "missingHoldings") };
       }
+      validateHoldings(data.holdings);
       const holdings = data.holdings.map(normalizeHolding);
       const current = stateRef.current;
       const closedHoldings = Array.isArray(data.closedHoldings)
@@ -2293,6 +2345,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         : migratePortfolioEvents(dcaState.holdings, closedHoldings, dcaState.dcaExecutions, importedEvents);
       const nextState: AppState = {
         ...current,
+        isRefreshing: false,
         loadFailed: false,
         storageError: "",
         groups: Array.isArray(data.groups) ? data.groups : current.groups,
@@ -2303,11 +2356,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         fundOrders,
         portfolioEvents,
         portfolioEventBaseline,
-        // upsertPortfolioSnapshot(snapshots, holdings, date) keeps all
-        // historical snapshots from the first arg and replaces only today's
-        // entry with a freshly computed one from `holdings`. Passing the
-        // imported snapshot array here preserves the 180-day trend history;
-        // the .slice(-180) inside the function caps the total length.
+        // Preserve imported historical snapshots and recompute today from the restored ledger.
         assetSnapshots: Array.isArray(data.assetSnapshots)
           ? upsertPortfolioSnapshot(data.assetSnapshots, dcaState.holdings, portfolioEvents, new Date(), portfolioEventBaseline)
           : upsertPortfolioSnapshot(current.assetSnapshots, dcaState.holdings, portfolioEvents, new Date(), portfolioEventBaseline),
@@ -2329,60 +2378,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const storageError = nextState.language === "en"
         ? "Import failed: browser extension storage is full. Market caches were cleared; please import again or clear local data first."
         : "导入失败：浏览器扩展存储空间不足，已尝试清理行情缓存，请重新导入或先清空本地数据。";
-      const saved = savePersistedState(buildPersistedState(nextState), {
-        clearCachesOnFailure: true,
-        errorMessage: storageError,
-      });
-      if (!saved.ok) return saved;
-      if (Array.isArray(data.savedBacktests) && typeof window !== "undefined") {
-        try {
-          window.localStorage.setItem(SAVED_BACKTESTS_KEY, JSON.stringify(data.savedBacktests.slice(0, 8)));
-        } catch {
-          nextState.storageError = nextState.language === "en"
-            ? "Portfolio data was restored, but saved backtest comparisons could not be stored."
-            : "持仓数据已恢复，但保存的回测对比方案未能写入存储。";
-        }
-      }
+      const result = replacePortfolio(rawRef.current,
+        () => savePersistedState(buildPersistedState(nextState), { clearCachesOnFailure: true }).ok,
+        Array.isArray(data.savedBacktests) ? data.savedBacktests : undefined);
+      if (result !== "saved") return { ok: false, error: result === "failed" ? storageError :
+        current.language === "en" ? "Portfolio changed. Retry import." : "其他窗口已更新资产，请重新导入。" };
+      writeStaleSnapshotRecomputeQueue([]);
       pruneCorporateActionCheckedAt(dcaState.holdings);
-      setState(nextState);
+      adoptPortfolio(nextState, readPortfolioRaw());
       void runRefresh(dcaState.holdings, { forceCorporateActions: true, bypassCoordination: true });
       return { ok: true };
     } catch {
       return { ok: false, error: importPortfolioError(stateRef.current.language, "invalidJson") };
     }
-  }, [applyDCAState, runRefresh]);
+  }, [adoptPortfolio, applyDCAState, runRefresh]);
 
-  const clearLocalData = useCallback(() => {
-    if (typeof window !== "undefined") {
-      window.localStorage.removeItem(STORAGE_KEY);
-      // Clear portfolio/runtime caches (chart, market page, FX rates,
-      // corporate actions, trading calendar, fund history …) while keeping
-      // research provider/search connections for the default reset path.
-      try {
-        const keysToRemove: string[] = [];
-        for (let i = 0; i < window.localStorage.length; i += 1) {
-          const key = window.localStorage.key(i);
-          if (
-            key &&
-            key.startsWith("asset-helper:") &&
-            key !== STORAGE_KEY &&
-            key !== STORAGE_BACKUP_KEY &&
-            key !== SAVED_BACKTESTS_KEY &&
-            !key.startsWith("asset-helper:research-")
-          ) {
-            keysToRemove.push(key);
-          }
-        }
-        keysToRemove.forEach((key) => window.localStorage.removeItem(key));
-      } catch {
-        // localStorage access can throw in private mode; ignore.
-      }
-    }
+  const clearLocalData = useCallback(() => withPortfolioLock(() => {
+    const next = blankState(stateRef.current);
+    const result = replacePortfolio(rawRef.current, () =>
+      savePersistedState(buildPersistedState(next), { clearCachesOnFailure: true }).ok);
+    if (result !== "saved") throw new Error("Could not reset portfolio");
+    adoptPortfolio(next, readPortfolioRaw());
+    clearPortfolioExtras(window.localStorage);
     pruneCorporateActionCheckedAt([]);
-    // Reset to a truly blank portfolio (no demo data) while preserving the
-    // user's UI preferences so the screen doesn't visually flip on clear.
-    setState((current) => blankState(current));
-  }, []);
+  }), [adoptPortfolio]);
 
   /* groups */
   const addGroup    = useCallback((g: Omit<Group, "id" | "sort">) => {

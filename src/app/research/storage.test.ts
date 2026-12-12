@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import {
   clearResearchLibrary,
+  exportResearchBackup, importResearchBackup, listResearchJobs,
   createResearchExternalSearchProfile,
   createResearchProviderProfile,
   loadResearchExternalSearchProfiles,
@@ -295,4 +296,35 @@ describe("research provider profile storage", () => {
     assert.equal(profile.authHeaderPrefix, "Bearer ");
     assert.equal(profile.maxResults, 50);
   });
+});
+
+test("backup round trip preserves matching credentials, never trusts imported secrets or redirects them", async () => {
+  const model = createResearchProviderProfile({ apiKey: "local-model", saveApiKey: true });
+  const search = createResearchExternalSearchProfile({ apiKey: "local-search", saveApiKey: false });
+  await saveResearchProviderProfiles({ activeProfileId: model.id, profiles: [model] });
+  await saveResearchExternalSearchProfiles({ activeProfileId: search.id, profiles: [search] });
+  const backup = await exportResearchBackup();
+  assert.doesNotMatch(JSON.stringify(backup), /local-model|local-search/);
+  backup.providers.profiles[0]!.apiKey = "from-file";
+  await importResearchBackup(backup);
+  assert.equal((await loadResearchProviderSettings()).apiKey, "local-model");
+  assert.equal((await loadResearchExternalSearchSettings()).apiKey, "local-search");
+  backup.providers.profiles[0]!.endpoint = "https://different.example/v1";
+  backup.externalSearch.profiles[0]!.authHeaderName = "Changed";
+  await importResearchBackup(backup);
+  assert.equal((await loadResearchProviderSettings()).apiKey, "");
+  assert.equal((await loadResearchExternalSearchSettings()).apiKey, "");
+});
+
+test("failed portfolio commit restores research rows, profiles and local credentials", async () => {
+  const model = createResearchProviderProfile({ apiKey: "preserve", saveApiKey: true });
+  await saveResearchProviderProfiles({ activeProfileId: model.id, profiles: [model] });
+  const backup = await exportResearchBackup();
+  const before = await listResearchJobs();
+  backup.providers.profiles[0]!.endpoint = "https://new.example";
+  backup.jobs = [{ id: "temporary", updatedAt: "2026-01-01" } as typeof backup.jobs[number]];
+  await assert.rejects(importResearchBackup(backup, () => { throw new Error("quota"); }), /quota/);
+  assert.deepEqual(await listResearchJobs(), before);
+  assert.equal((await loadResearchProviderSettings()).apiKey, "preserve");
+  assert.equal((await loadResearchProviderSettings()).endpoint, model.endpoint);
 });

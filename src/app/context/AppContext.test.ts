@@ -7,6 +7,7 @@ import {
   computeStats,
   correctMigratedHoldingDividend,
   loadInitialState,
+  sameSnapshotInputs,
   preserveHoldingLedgerFields,
   resolveFundDividendReinvestPrice,
 } from "./AppContext";
@@ -329,16 +330,16 @@ describe("loadInitialState", () => {
     }
   });
 
-  test("falls back to default state when persisted JSON is corrupt", async () => {
+  test("pauses saving and hides demo assets when persisted JSON is corrupt", async () => {
     await withMockWindow({
       localStorage: createLocalStorageMock({
         "asset-helper:v2": "{bad json",
       }).localStorage as unknown as Storage,
     }, async () => {
       const state = loadInitialState();
-      assert.ok(state.holdings.length > 0);
-      assert.ok(state.groups.length > 0);
-      assert.ok(state.closedHoldings.length > 0);
+      assert.equal(state.loadFailed, true);
+      assert.deepEqual(state.holdings, []);
+      assert.deepEqual(state.closedHoldings, []);
     });
   });
 
@@ -556,5 +557,24 @@ describe("mergeFundNavHistory", () => {
       { date: "2026-06-10", nav: 1, purchaseStatus: "suspended" },
     ]);
     assert.equal(mergeFundNavHistory(merged, undefined), merged);
+  });
+});
+
+test("discard backfills started before edits or an import, even for the same holding ID", () => {
+  const original = loadInitialState(null);
+  assert.ok(sameSnapshotInputs(original, { ...original }));
+  assert.equal(sameSnapshotInputs(original, { ...original, holdings: original.holdings.map(h => ({ ...h, quantity: 1 })) }), false);
+  assert.equal(sameSnapshotInputs(original, { ...original, portfolioEvents: [...original.portfolioEvents] }), false);
+  assert.equal(sameSnapshotInputs(original, { ...original, portfolioEventBaseline: { ...original.portfolioEventBaseline } }), false);
+});
+
+test("invalid portfolios never hydrate into writable demo state", async () => {
+  const { localStorage, store } = createLocalStorageMock();
+  await withMockWindow({ localStorage: localStorage as Storage }, () => {
+    for (const raw of ["", "{}", '{"holdings":[{}]}']) {
+      localStorage.setItem("asset-helper:v2", raw);
+      assert.equal(loadInitialState().loadFailed, true);
+      assert.equal(store.get("asset-helper:v2"), raw);
+    }
   });
 });

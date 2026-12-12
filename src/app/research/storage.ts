@@ -441,7 +441,7 @@ export async function loadResearchProviderProfiles(): Promise<ResearchProviderCo
   const sharedSessionKeys = await readSessionValue<Record<string, string>>(SESSION_API_KEY_STORAGE_KEY) ?? {};
   const profiles = stored.profiles.map((profile) => normalizeSettings({
     ...profile,
-    apiKey: sessionApiKeys.get(profile.id) || sharedSessionKeys[profile.id] || (profile.hasSavedApiKey ? savedKeys[profile.id] ?? "" : ""),
+    apiKey: (chromeStorage("session") ? sharedSessionKeys[profile.id] : sessionApiKeys.get(profile.id)) || (profile.hasSavedApiKey ? savedKeys[profile.id] ?? "" : ""),
     saveApiKey: Boolean(profile.hasSavedApiKey),
   }));
   const activeProfileId = profiles.some((profile) => profile.id === stored.activeProfileId)
@@ -683,7 +683,7 @@ export async function loadResearchExternalSearchProfiles(): Promise<ResearchExte
   const sharedSessionKeys = await readSessionValue<Record<string, string>>(SESSION_EXTERNAL_SEARCH_API_KEY_STORAGE_KEY) ?? {};
   const profiles = stored.profiles.map((profile) => normalizeExternalSearchSettings({
     ...profile,
-    apiKey: sessionExternalSearchApiKeys.get(profile.id) || sharedSessionKeys[profile.id] || (profile.hasSavedApiKey ? savedKeys[profile.id] ?? "" : ""),
+    apiKey: (chromeStorage("session") ? sharedSessionKeys[profile.id] : sessionExternalSearchApiKeys.get(profile.id)) || (profile.hasSavedApiKey ? savedKeys[profile.id] ?? "" : ""),
     saveApiKey: Boolean(profile.hasSavedApiKey),
   }));
   const activeProfileId = profiles.some((profile) => profile.id === stored.activeProfileId)
@@ -990,32 +990,81 @@ export async function exportResearchBackup(): Promise<ResearchBackupData> {
   };
 }
 
-export async function importResearchBackup(value: unknown): Promise<void> {
-  if (!value || typeof value !== "object") return;
+type Connection = ResearchProviderSettings | ResearchExternalSearchSettings;
+
+function restoreConnections<T extends Connection>(incoming: T[], local: T[], normalize: (item: T) => T) {
+  const seen = new Set<string>();
+  return incoming.map(item => {
+    if (!item?.id || typeof item.id !== "string" || seen.has(item.id)) throw new Error("Invalid connection ID");
+    seen.add(item.id);
+    const clean = normalize({ ...item, apiKey: "", saveApiKey: false });
+    const match = local.find(existing =>
+      existing.id === clean.id && existing.endpoint === clean.endpoint &&
+      existing.authHeaderName === clean.authHeaderName && existing.authHeaderPrefix === clean.authHeaderPrefix &&
+      ("preset" in existing && "preset" in clean
+        ? existing.preset === clean.preset && existing.protocol === clean.protocol && existing.authMode === clean.authMode
+        : "provider" in existing && "provider" in clean && existing.provider === clean.provider));
+    return { ...clean, apiKey: match?.apiKey ?? "", saveApiKey: Boolean(match?.apiKey && match.saveApiKey) };
+  });
+}
+
+type Undo = () => Promise<void>;
+
+// Journal only the rows we touch, including records evicted by retention limits.
+async function mergeRecords<T extends { id: string; updatedAt: string }>(
+  store: string, records: T[], limit: number, undo: Undo[],
+) {
+  if (!records.length) return;
+  const before = new Map((await allRecords<T>(store)).map(row => [row.id, row]));
+  const next = new Map(before);
+  for (const row of records) {
+    if (typeof row?.id !== "string" || !row.id || typeof row.updatedAt !== "string") throw new Error("Invalid research record");
+    next.set(row.id, row);
+  }
+  const overflow = [...next.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(limit);
+  for (const row of overflow) next.delete(row.id);
+  for (const [id, row] of before) {
+    if (next.has(id)) continue;
+    await deleteRecord(store, id);
+    undo.push(() => putRecord(store, row));
+  }
+  for (const [id, row] of next) {
+    const old = before.get(id);
+    if (old === row) continue;
+    await putRecord(store, row);
+    undo.push(() => old ? putRecord(store, old) : deleteRecord(store, id));
+  }
+}
+
+export async function importResearchBackup(value: unknown, commit: () => void = () => {}) {
+  if (value == null) return commit();
+  if (typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid research backup");
   const backup = value as Partial<ResearchBackupData>;
-  const jobs = Array.isArray(backup.jobs) ? backup.jobs : [];
-  const reports = Array.isArray(backup.reports) ? backup.reports : [];
-  await Promise.all([
-    ...jobs.filter((item): item is ResearchJob => Boolean(item?.id && item?.updatedAt)).map((item) => putRecord(JOB_STORE, normalizeLegacyWorkflow(item))),
-    ...reports.filter((item): item is ResearchReport => Boolean(item?.id && item?.updatedAt)).map((item) => putRecord(REPORT_STORE, normalizeLegacyWorkflow(item))),
-  ]);
-  if (backup.providers?.profiles?.length) {
-    await saveResearchProviderProfiles({
-      activeProfileId: backup.providers.activeProfileId,
-      workflowRoutes: backup.providers.workflowRoutes,
-      profiles: backup.providers.profiles.map((profile) => ({ ...profile, apiKey: "", saveApiKey: false })),
-    });
+  const undo: Undo[] = [];
+  try {
+    if (backup.providers?.profiles?.length) {
+      const previous = await loadResearchProviderProfiles();
+      const profiles = restoreConnections(backup.providers.profiles, previous.profiles, normalizeSettings);
+      undo.push(() => saveResearchProviderProfiles(previous));
+      await saveResearchProviderProfiles({ ...backup.providers, profiles });
+    }
+    if (backup.externalSearch?.profiles?.length) {
+      const previous = await loadResearchExternalSearchProfiles();
+      const profiles = restoreConnections(backup.externalSearch.profiles, previous.profiles, normalizeExternalSearchSettings);
+      undo.push(() => saveResearchExternalSearchProfiles(previous));
+      await saveResearchExternalSearchProfiles({ ...backup.externalSearch, profiles });
+    }
+    await mergeRecords(JOB_STORE, (backup.jobs ?? []).map(normalizeLegacyWorkflow), MAX_RESEARCH_JOBS, undo);
+    await mergeRecords(REPORT_STORE, (backup.reports ?? []).map(normalizeLegacyWorkflow), MAX_RESEARCH_REPORTS, undo);
+    commit();
+  } catch (error) {
+    const failures: unknown[] = [];
+    for (const restore of undo.reverse()) {
+      try { await restore(); } catch (failure) { failures.push(failure); }
+    }
+    if (failures.length) throw new AggregateError([error, ...failures], "Incomplete research rollback");
+    throw error;
   }
-  if (backup.externalSearch?.profiles?.length) {
-    await saveResearchExternalSearchProfiles({
-      activeProfileId: backup.externalSearch.activeProfileId,
-      profiles: backup.externalSearch.profiles.map((profile) => ({ ...profile, apiKey: "", saveApiKey: false })),
-    });
-  }
-  await Promise.all([
-    pruneRecords<ResearchJob>(JOB_STORE, MAX_RESEARCH_JOBS),
-    pruneRecords<ResearchReport>(REPORT_STORE, MAX_RESEARCH_REPORTS),
-  ]);
 }
 
 export async function clearResearchLibrary(options: { includeSettings?: boolean; includeApiKey?: boolean } = {}) {

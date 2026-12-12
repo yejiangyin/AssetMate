@@ -35,6 +35,7 @@ export function normalizeOpenMode(value: unknown): ExtensionOpenMode {
 
 export function getExtensionViewMode(): ExtensionOpenMode {
   if (typeof window === "undefined") return DEFAULT_OPEN_MODE;
+  if (window.location.pathname === "/sidepanel.html") return "sidepanel";
   const params = new URLSearchParams(window.location.search);
   return normalizeOpenMode(params.get("view"));
 }
@@ -100,7 +101,7 @@ async function openSidePanelFromCurrentGesture() {
   if (!chromeApi?.sidePanel?.open) return { ok: false, reason: "sidepanel_unavailable" };
   try {
     if (chromeApi.sidePanel.setOptions) {
-      await chromeApi.sidePanel.setOptions({ path: "index.html?view=sidepanel", enabled: true });
+      await chromeApi.sidePanel.setOptions({ path: "sidepanel.html", enabled: true });
     }
     if (chromeApi.sidePanel.setPanelBehavior) {
       await chromeApi.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });

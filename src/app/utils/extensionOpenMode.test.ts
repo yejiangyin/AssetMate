@@ -16,6 +16,9 @@ describe("extensionOpenMode", () => {
   test("normalizes and reads view mode from the URL", async () => {
     assert.equal(normalizeOpenMode("sidepanel"), "sidepanel");
     assert.equal(normalizeOpenMode("other"), "popup");
+    await withMockWindow({ location: { pathname: "/sidepanel.html" } as Location }, () => {
+      assert.equal(getExtensionViewMode(), "sidepanel");
+    });
 
     await withMockWindow({
       location: { search: "?view=sidepanel" } as Location,
@@ -140,7 +143,7 @@ describe("extensionOpenMode", () => {
     try {
       assert.deepEqual(await openExtensionMode("sidepanel"), { ok: true });
       assert.deepEqual(calls, [
-        "setOptions:index.html?view=sidepanel:true",
+        "setOptions:sidepanel.html:true",
         "behavior:true",
         "popup:",
         "open:7",

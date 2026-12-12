@@ -27,7 +27,7 @@
     }
   },
   "side_panel": {
-    "default_path": "index.html?view=sidepanel"
+    "default_path": "sidepanel.html"
   },
   "background": {
     "service_worker": "background.js"

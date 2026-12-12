@@ -42,6 +42,7 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     rollupOptions: {
+      input: ["index.html", "sidepanel.html"],
       output: {
         manualChunks(id) {
           if (!id.includes('node_modules')) return undefined;

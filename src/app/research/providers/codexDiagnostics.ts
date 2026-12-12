@@ -202,7 +202,7 @@ export async function runCodexDiagnostics(
     return steps;
   }
   const started = Date.now();
-  const progress = { headersMs: 0, firstByteMs: 0, bytes: 0, events: 0, lastEvent: "", text: "", facts: "" };
+  const progress = { headersMs: null as number | null, firstByteMs: null as number | null, bytes: 0, events: 0, lastEvent: "", text: "", facts: "" };
   try {
     await timed(responsesTimeout, async (signal) => {
       const response = await fetch(resolveResearchEndpoint(endpoint, "responses", input.model, true, "openai_codex"), {
@@ -231,7 +231,7 @@ export async function runCodexDiagnostics(
       try {
         while (true) {
           const { value, done } = await reader.read();
-          if (value?.byteLength && !progress.firstByteMs) progress.firstByteMs = Date.now() - started;
+          if (value?.byteLength && progress.firstByteMs === null) progress.firstByteMs = Date.now() - started;
           progress.bytes += value?.byteLength ?? 0;
           buffer += decoder.decode(value, { stream: !done });
           const blocks = buffer.split(/\r?\n\r?\n/);
@@ -256,7 +256,7 @@ export async function runCodexDiagnostics(
     });
     const ms = Date.now() - started;
     const ok = progress.facts.startsWith("HTTP 200") && /\bok\b/i.test(progress.text);
-    const timing = `响应头 ${progress.headersMs}ms · 首字节 ${progress.firstByteMs || "-"}ms · ${progress.bytes} 字节 · ${progress.events} 个事件${progress.lastEvent ? ` · 最后事件 ${progress.lastEvent}` : ""}`;
+    const timing = `响应头 ${progress.headersMs}ms · 首字节 ${progress.firstByteMs ?? "-"}ms · ${progress.bytes} 字节 · ${progress.events} 个事件${progress.lastEvent ? ` · 最后事件 ${progress.lastEvent}` : ""}`;
     push({
       id: "responses",
       label: "最小对话请求",
@@ -267,8 +267,11 @@ export async function runCodexDiagnostics(
       ms,
     });
   } catch (error) {
-    const stage = !progress.headersMs ? "等待响应头" : !progress.firstByteMs ? `已收到响应头（${progress.headersMs}ms · ${progress.facts}），等待首字节` : `已收到 ${progress.bytes} 字节、${progress.events} 个事件${progress.lastEvent ? `（最后 ${progress.lastEvent}）` : ""}，等待结束事件`;
-    push({ id: "responses", label: "最小对话请求", status: "fail", detail: `${describeError(error, responsesTimeout)} · 卡在：${stage}`, ms: Date.now() - started });
+    const stage = progress.headersMs === null ? "等待响应头" : progress.firstByteMs === null ? `已收到响应头（${progress.headersMs}ms · ${progress.facts}），等待首字节` : `已收到 ${progress.bytes} 字节、${progress.events} 个事件${progress.lastEvent ? `（最后 ${progress.lastEvent}）` : ""}，等待结束事件`;
+    const detail = error instanceof StepTimeout && progress.headersMs !== null
+      ? `请求在 ${responsesTimeout / 1000} 秒后超时`
+      : describeError(error, responsesTimeout);
+    push({ id: "responses", label: "最小对话请求", status: "fail", detail: `${detail} · 卡在：${stage}`, ms: Date.now() - started });
   }
   return steps;
 }

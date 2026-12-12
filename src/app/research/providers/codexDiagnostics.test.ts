@@ -63,7 +63,8 @@ describe("Codex connection diagnostics", () => {
     assert.equal(byId.responses?.status, "skip");
   });
 
-  test("reports where a /responses request stalls", async () => {
+  test("reports where a /responses request stalls even when headers arrive in 0 ms", async (t) => {
+    t.mock.method(Date, "now", () => 1_800_000_000_000);
     const steps = await withFetch(async (url, init) => {
       if (url.hostname === "registry.npmjs.org") throw new TypeError("offline");
       if (url.pathname.endsWith("/responses")) {
@@ -76,7 +77,8 @@ describe("Codex connection diagnostics", () => {
     }, () => runCodexDiagnostics({ ...input, timeoutsMs: { responses: 200 } }));
     const responses = steps.find((step) => step.id === "responses");
     assert.equal(responses?.status, "fail");
-    assert.match(responses?.detail ?? "", /卡在：已收到响应头.*等待首字节/);
+    assert.match(responses?.detail ?? "", /卡在：已收到响应头（0ms.*等待首字节/);
+    assert.doesNotMatch(responses?.detail ?? "", /响应头一直未返回/);
   });
 
   test("flags a Cloudflare challenge on the unauthenticated probe", async () => {

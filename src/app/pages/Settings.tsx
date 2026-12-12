@@ -8,6 +8,7 @@ import {
   RefreshCw, Moon, Sun, Monitor, ChevronRight, Check, Shield,
   Zap, AlertCircle, CalendarClock, Languages, PanelRight, PlugZap,
 } from "lucide-react";
+import { withPortfolioLock } from "../context/portfolioStorage";
 import { useApp } from "../context/AppContext";
 import type { ThemeColors } from "../context/AppContext";
 import { motion, AnimatePresence } from "motion/react";
@@ -227,7 +228,7 @@ export function Settings() {
     tradeTimeOnly, setTradeTimeOnly,
     dividendReinvest, setDividendReinvest,
     defaultOpenMode,
-    exportPortfolio, importPortfolio, clearLocalData,
+    exportPortfolio, importPortfolio, clearLocalData, loadFailed,
     tc, dcaPlans, openDCAPanel,
   } = useApp();
 
@@ -272,16 +273,17 @@ export function Settings() {
   }, []);
 
   const downloadCompleteBackup = async () => {
-    const portfolioBackup = JSON.parse(exportPortfolio()) as { data?: Record<string, unknown> };
-    portfolioBackup.data = {
-      ...(portfolioBackup.data ?? {}),
-      research: await exportResearchBackup(),
-    };
-    const blob = new Blob([JSON.stringify(portfolioBackup, null, 2)], { type: "application/json;charset=utf-8" });
+    let contents = exportPortfolio();
+    if (!loadFailed) {
+      const portfolioBackup = JSON.parse(contents);
+      portfolioBackup.data.research = await exportResearchBackup();
+      contents = JSON.stringify(portfolioBackup, null, 2);
+    }
+    const blob = new Blob([contents], { type: "application/json;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `asset-helper-complete-${localDateYMD(new Date())}.json`;
+    a.download = `asset-helper-${loadFailed ? "recovery" : "complete"}-${localDateYMD(new Date())}.json`;
     a.style.display = "none";
     document.body.appendChild(a);
     a.click();
@@ -292,14 +294,19 @@ export function Settings() {
   };
 
   const handleClearAllData = async () => {
-    if (clearResearchToo) await downloadCompleteBackup();
-    clearLocalData();
-    if (clearResearchToo) {
-      await clearResearchLibrary({ includeSettings: true, includeApiKey: true });
+    try {
+      if (clearResearchToo) {
+        if (loadFailed) throw new Error("Complete backup unavailable");
+        await downloadCompleteBackup();
+      }
+      await clearLocalData();
+      if (clearResearchToo) await clearResearchLibrary({ includeSettings: true, includeApiKey: true });
+      setShowClearConfirm(false);
+      setClearResearchToo(false);
+      showToast(text.clearOk);
+    } catch {
+      showToast(language === "en" ? "Reset incomplete. Check local data." : "重置未完成，请检查本地数据。", "error");
     }
-    setShowClearConfirm(false);
-    setClearResearchToo(false);
-    showToast(text.clearOk);
   };
 
   const handleExport = async () => {
@@ -327,20 +334,28 @@ export function Settings() {
 
   const handleImportFile = async (file?: File) => {
     if (!file) return;
+    let failureMessage: string = text.importFail;
     try {
       if (file.size > MAX_IMPORT_FILE_BYTES) {
         showToast(text.importTooLarge, "error");
         return;
       }
       const raw = await file.text();
-      const result = importPortfolio(raw);
-      if (result.ok) {
-        const parsed = JSON.parse(raw) as { data?: { research?: unknown }; research?: unknown };
-        await importResearchBackup(parsed.data?.research ?? parsed.research);
-      }
-      showToast(result.ok ? text.importOk : result.error ?? text.importFail, result.ok ? "success" : "error");
-    } catch {
-      showToast(text.importFail, "error");
+      const parsed = JSON.parse(raw);
+      const data = parsed?.data ?? parsed;
+      if (!Array.isArray(data?.holdings)) throw new Error("Missing holdings");
+      await withPortfolioLock(() => importResearchBackup(data.research ?? parsed.research, () => {
+        const result = importPortfolio(raw);
+        if (!result.ok) {
+          failureMessage = result.error ?? text.importFail;
+          throw new Error(failureMessage);
+        }
+      }));
+      showToast(text.importOk);
+    } catch (error) {
+      showToast(error instanceof AggregateError
+        ? (language === "en" ? "Import failed. Rollback incomplete." : "导入失败，部分数据未能回滚，请检查备份。")
+        : failureMessage, "error");
     } finally {
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
@@ -558,7 +573,7 @@ export function Settings() {
       <div className="mt-4 px-3">
         <p style={{ color: tc.textMuted, fontSize: 11, fontWeight: 500, marginBottom: 6, paddingLeft: 2 }}>{text.data}</p>
         <SectionCard tc={tc}>
-          <SettingRow icon={Download} label={text.exportData} description={text.exportDesc} iconColor="#31D08B" tc={tc}>
+          <SettingRow icon={Download} label={text.exportData} description={loadFailed ? (language === "en" ? "Download original unreadable portfolio data" : "原样下载无法解析的资产数据，供恢复使用") : text.exportDesc} iconColor="#31D08B" tc={tc}>
             <button onClick={() => void handleExport()}
               className="flex items-center gap-1 rounded-lg px-2.5 py-1.5"
               style={{ background: "rgba(49,208,139,0.1)", color: "#31D08B", fontSize: 11 }}>
@@ -648,6 +663,7 @@ export function Settings() {
               >
                 <input
                   type="checkbox"
+                  disabled={loadFailed}
                   checked={clearResearchToo}
                   onChange={(event) => setClearResearchToo(event.target.checked)}
                   className="mt-0.5 h-4 w-4 accent-[#F24E4E]"
@@ -657,7 +673,7 @@ export function Settings() {
                     {language === "en" ? "Also reset research and connection settings" : "同时重置投研与连接设置"}
                   </span>
                   <span className="mt-1 block text-[10px] leading-4" style={{ color: tc.textMuted }}>
-                    {language === "en"
+                    {loadFailed ? (language === "en" ? "Restore the portfolio before resetting research." : "请先恢复资产数据，再重置投研与连接。") : language === "en"
                       ? "A complete backup without API keys will be downloaded first. Saved keys will be removed and must be entered again."
                       : "执行前会自动下载不含 API Key 的完整备份；已保存密钥会被清除，之后需要重新填写。"}
                   </span>
